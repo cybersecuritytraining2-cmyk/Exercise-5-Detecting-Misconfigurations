@@ -1,0 +1,102 @@
+# REFERENCE SOLUTION — copy this to .github/workflows/security-scan.yml
+#
+# Detection-only pipeline. It statically analyses this repository's workflows for the
+# four CI/CD misconfigurations bundled here and publishes findings to the Security tab
+# as SARIF, plus a runtime egress-audit layer from StepSecurity.
+#
+# Nothing here attacks anything — it only inspects and reports.
+name: Pipeline Security Scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Least privilege for the whole workflow; jobs widen only what they need.
+permissions:
+  contents: read
+
+jobs:
+  # ----------------------------------------------------------------------------
+  # 1) zizmor — GitHub Actions-aware static analysis (Trail of Bits).
+  #    Strong at: dangerous triggers, template/expression injection (with taint
+  #    tracking through step outputs), unpinned actions, excessive permissions.
+  # ----------------------------------------------------------------------------
+  zizmor:
+    name: zizmor (Actions SAST)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write     # upload SARIF to code scanning
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install zizmor
+        run: pip install zizmor
+      - name: Run zizmor
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}   # lets zizmor resolve action refs online
+        run: zizmor --format sarif . > zizmor.sarif
+      - name: Upload zizmor SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: zizmor.sarif
+          category: zizmor
+
+  # ----------------------------------------------------------------------------
+  # 2) Semgrep — registry CI/CD rulesets.
+  #    Strong at: pull_request_target code checkout, direct ${{ github.* }}
+  #    interpolation in run:. (Note: misses injections laundered through step
+  #    outputs — see Exercise_5.md, that is the point of running both tools.)
+  # ----------------------------------------------------------------------------
+  semgrep:
+    name: Semgrep (CI/CD rulesets)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    container:
+      image: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run Semgrep
+        run: semgrep scan --config p/github-actions --config p/ci --sarif --output semgrep.sarif
+      - name: Upload Semgrep SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  # ----------------------------------------------------------------------------
+  # 3) StepSecurity Harden-Runner — runtime detection layer.
+  #    In audit mode it records every outbound network call, file write, and
+  #    process for the job, and surfaces unexpected egress + unpinned/tampered
+  #    actions in the run's StepSecurity insights. Catches the *behaviour* that
+  #    static tools (and missing-authorization logic flaws) can hide.
+  # ----------------------------------------------------------------------------
+  stepsecurity:
+    name: StepSecurity Harden-Runner (runtime egress audit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner and start auditing
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Note
+        run: |
+          echo "Harden-Runner is recording outbound traffic, file, and process events."
+          echo "Open the StepSecurity insights link in this run's summary to review egress"
+          echo "and to get recommended allow-listed policies and SHA-pin suggestions."
